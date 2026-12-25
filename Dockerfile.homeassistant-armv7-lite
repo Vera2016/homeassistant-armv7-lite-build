@@ -1,0 +1,59 @@
+FROM --platform=linux/arm/v7 python:3.14-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193 AS builder
+
+RUN apk add --no-cache \
+    build-base binutils linux-headers libffi-dev openssl-dev zlib-dev jpeg-dev ffmpeg-dev \
+    cargo rust git pkgconfig autoconf automake cmake
+
+WORKDIR /usr/src/app
+COPY . .
+COPY hassio_stub.py /tmp/hassio_stub.py
+
+RUN rm -rf homeassistant/components/hassio && \
+    mkdir -p homeassistant/components/hassio && \
+    cp /tmp/hassio_stub.py homeassistant/components/hassio/__init__.py && \
+    printf '{"domain":"hassio","name":"Supervisor","requirements":[],"dependencies":[]}\n' > homeassistant/components/hassio/manifest.json && \
+    find homeassistant -path "*/translations/*.json" \
+      ! -name "en.json" ! -name "zh-Hans.json" ! -name "zh-Hant.json" -delete && \
+    python -c 'import json,pathlib; [p.write_text(json.dumps({**json.loads(p.read_text()),"requirements":[]})) for p in [pathlib.Path("homeassistant/components/cloud/manifest.json"),pathlib.Path("homeassistant/components/assist_pipeline/manifest.json")] if p.is_file()]' && \
+    grep -viE '^\s*(aiohasupervisor|supervisor|openai|boto3|botocore|s3transfer|grpcio|pychromecast|pymicro-vad|pyspeex-noise)' requirements.txt > req_base.txt
+
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install --default-timeout=120 --retries 5 --find-links=/root/.cache/pip/wheels -r req_base.txt && \
+    pip install --default-timeout=120 --retries 5 --find-links=/root/.cache/pip/wheels \
+      python-miio micloud \
+      paho-mqtt aioesphomeapi bleak-esphome esphome-dashboard-api \
+      noiseprotocol chacha20poly1305-reuseable \
+      matter-python-client matter-ble-proxy \
+      av wakeonlan netifaces pycryptodome protobuf pydantic pydantic-core && \
+    pip install --default-timeout=120 --retries 5 --find-links=/root/.cache/pip/wheels setuptools && \
+    pip install --no-index --no-build-isolation --no-deps .
+
+RUN find /opt/venv/lib -type d \( -name "tests" -o -name "test" -o -name "testing" \) -exec rm -rf {} + && \
+    find /opt/venv/lib -path "*/hass_frontend/translations/*" -type f \
+      ! -name "en-*.json" ! -name "zh-Hans-*.json" ! -name "zh-Hant-*.json" -delete 2>/dev/null || true && \
+    find /opt/venv/lib -path "*/hass_frontend/static/translations/*" -type f \
+      ! -name "en-*" ! -name "zh-Hans-*" ! -name "zh-Hant-*" -delete 2>/dev/null || true && \
+    find /opt/venv/lib -path "*/hass_frontend/*" -name "*.map" -type f -delete 2>/dev/null || true && \
+    find /opt/venv/lib -path "*/babel/locale-data/*.dat" -type f \
+      ! -name "root.dat" ! -name "en*.dat" ! -name "zh*.dat" -delete 2>/dev/null || true && \
+    printf 'class MicroVad:\n    def __init__(self, *a, **k): pass\n    def Process10ms(self, *a, **k): return 0.0\n' > /opt/venv/lib/python3.14/site-packages/pymicro_vad.py && \
+    printf 'class AudioProcessor:\n    def __init__(self, *a, **k): pass\n    def Process10ms(self, *a, **k): return a[0] if a else b""\n' > /opt/venv/lib/python3.14/site-packages/pyspeex_noise.py && \
+    python -m compileall -b -q -f /opt/venv/lib && \
+    find /opt/venv/lib -name "*.py" -type f ! -path "*/site-packages/homeassistant/*" -delete && \
+    find /opt/venv/lib -name "__pycache__" -type d -exec rm -rf {} + && \
+    find /opt/venv -name "*.so*" -type f -exec strip --strip-unneeded {} + 2>/dev/null || true
+
+FROM --platform=linux/arm/v7 python:3.14-alpine@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193
+
+RUN apk add --no-cache libffi openssl zlib libjpeg-turbo libturbojpeg ffmpeg libstdc++ tzdata iputils
+
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+VOLUME /config
+EXPOSE 8123
+
+CMD ["hass", "-c", "/config"]
